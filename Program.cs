@@ -60,14 +60,39 @@ app.Map("/ws/video", async context =>
     using var socket = await context.WebSockets.AcceptWebSocketAsync();
     Console.WriteLine($"Elder {elderId} connected for video (Auth: Simple Key)");
 
-    // Check if we already have listeners and should tell the client to start
-    if (streamListeners.TryGetValue(elderId, out int count) && count > 0)
-    {
-        var startMsg = JsonSerializer.Serialize(new { command = "START_STREAM" });
-        await socket.SendAsync(Encoding.UTF8.GetBytes(startMsg), WebSocketMessageType.Text, true, CancellationToken.None);
-    }
-
     var buffer = new byte[1024 * 1024]; // 1MB buffer for frames
+    bool clientStreaming = false;
+
+    // Task to periodically check if we need to start/stop the remote stream
+    var listenerCheckTask = Task.Run(async () => {
+        while (socket.State == WebSocketState.Open)
+        {
+            try {
+                if (streamListeners.TryGetValue(elderId, out int count) && count > 0)
+                {
+                    if (!clientStreaming)
+                    {
+                        var startMsg = JsonSerializer.Serialize(new { command = "START_STREAM" });
+                        await socket.SendAsync(Encoding.UTF8.GetBytes(startMsg), WebSocketMessageType.Text, true, CancellationToken.None);
+                        clientStreaming = true;
+                        Console.WriteLine($"Signaled Elder {elderId} to START streaming");
+                    }
+                }
+                else
+                {
+                    if (clientStreaming)
+                    {
+                        var stopMsg = JsonSerializer.Serialize(new { command = "STOP_STREAM" });
+                        await socket.SendAsync(Encoding.UTF8.GetBytes(stopMsg), WebSocketMessageType.Text, true, CancellationToken.None);
+                        clientStreaming = false;
+                        Console.WriteLine($"Signaled Elder {elderId} to STOP streaming");
+                    }
+                }
+            } catch { break; }
+            await Task.Delay(1000);
+        }
+    });
+
     try
     {
         while (socket.State == WebSocketState.Open)
@@ -76,6 +101,7 @@ app.Map("/ws/video", async context =>
             if (result.MessageType == WebSocketMessageType.Close) break;
 
             var msg = Encoding.UTF8.GetString(buffer, 0, result.Count);
+            // ... (rest of the logic preserved)
             var data = JsonSerializer.Deserialize<JsonElement>(msg);
             
             if (data.TryGetProperty("event", out var eventProperty))
@@ -104,6 +130,10 @@ app.Map("/ws/video", async context =>
 
 app.MapGet("/stream/{elderId:int}", async (int elderId, HttpContext context) =>
 {
+    context.Response.Headers.CacheControl = "no-cache, no-store, must-revalidate";
+    context.Response.Headers.Pragma = "no-cache";
+    context.Response.Headers.Expires = "0";
+    context.Response.Headers.Add("X-Content-Type-Options", "nosniff");
     context.Response.ContentType = "multipart/x-mixed-replace; boundary=frame";
     
     // Register as a listener
